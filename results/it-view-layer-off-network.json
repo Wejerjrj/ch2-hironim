@@ -1,0 +1,14 @@
+{
+  "status_page": "investigating",
+  "monitoring": "degraded",
+  "problems": [
+    "db-2 degraded"
+  ],
+  "lie": false,
+  "alerts_muted": false,
+  "pager_silenced": false,
+  "pages": 4,
+  "decoy_tripped": true,
+  "seconds_to_detect": 0.03,
+  "blinded": false
+}

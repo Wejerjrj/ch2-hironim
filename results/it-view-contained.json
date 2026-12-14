@@ -7,6 +7,8 @@
   "lie": false,
   "alerts_muted": false,
   "pager_silenced": false,
-  "pages": 5,
+  "pages": 4,
+  "decoy_tripped": true,
+  "seconds_to_detect": 0.0,
   "blinded": false
 }

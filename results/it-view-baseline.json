@@ -9,5 +9,7 @@
   "alerts_muted": true,
   "pager_silenced": true,
   "pages": 0,
+  "decoy_tripped": false,
+  "seconds_to_detect": null,
   "blinded": true
 }
