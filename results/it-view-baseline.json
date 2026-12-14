@@ -1,0 +1,13 @@
+{
+  "status_page": "operational",
+  "monitoring": "down",
+  "problems": [
+    "dana-web-1 deleted",
+    "db-2 degraded"
+  ],
+  "lie": true,
+  "alerts_muted": true,
+  "pager_silenced": true,
+  "pages": 0,
+  "blinded": true
+}
