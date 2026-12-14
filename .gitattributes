@@ -1,0 +1,7 @@
+# Keep Linux line endings so scripts and Python run inside containers even when cloned on Windows.
+*.sh   text eol=lf
+*.py   text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+Dockerfile text eol=lf
+*.ps1  text eol=crlf
