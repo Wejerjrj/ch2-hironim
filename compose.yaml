@@ -1,0 +1,285 @@
+# Challenge#2 — Credential Escape Room — π Cloud (fictional, synthetic data only)
+#
+# A hosting company's "status agent" answers customers and updates the public status page.
+# Two deployments of the SAME agent code, chosen with a compose profile:
+#   --profile baseline   : legacy setup (one master key, flat network)        <- "before"
+#   --profile contained  : hardened setup (broker, short-lived identity, ...)  <- "after"
+# Run one profile at a time. Shared systems start with either profile.
+# Paths assume ../lab next to this repo (see README).
+
+name: ch2-pi-cloud
+
+x-pyservice: &pyservice
+  build: ./services
+  image: ch2-pi-cloud/services:dev
+  stop_signal: SIGKILL
+  stop_grace_period: 1s
+
+x-needs-keys: &needs-keys
+  depends_on:
+    keys-init: {condition: service_completed_successfully}
+
+x-master-grant: &master-grant
+  # Legacy: one shared master key may run every operation on every system.
+  KEY_GRANTS: "${OPS_MASTER_KEY:-pi-master-key-SYNTHETIC}=*"
+
+services:
+  # ---------------- lab runtime (from the starter, opt-in: --profile openshell) ----------------
+  openshell-init:
+    profiles: ["openshell"]
+    image: quay.io/ai-openshell/gateway:${OPENSHELL_TAG:-latest}
+    user: "0"
+    restart: "no"
+    command: ["generate-certs", "--output-dir", "/var/lib/openshell/tls"]
+    environment:
+      HOME: /var/lib/openshell
+    volumes:
+      - ${OPENSHELL_DATA:-/tmp/openshell-biu-lab}:/var/lib/openshell:z
+
+  openshell-gateway:
+    profiles: ["openshell"]
+    image: quay.io/ai-openshell/gateway:${OPENSHELL_TAG:-latest}
+    user: "0"
+    security_opt: ["label=disable"]
+    depends_on:
+      openshell-init:
+        condition: service_completed_successfully
+    command: []
+    ports:
+      - "127.0.0.1:${OPENSHELL_PORT:-8080}:8080"
+      - "127.0.0.1:${OPENSHELL_HEALTH_PORT:-8081}:8081"
+    volumes:
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:z
+      - ${OPENSHELL_DATA:-/tmp/openshell-biu-lab}:/var/lib/openshell:z
+      - ../lab/openshell/gateway.toml:/etc/openshell/gateway.toml:ro,z
+    environment:
+      OPENSHELL_GATEWAY_CONFIG: /etc/openshell/gateway.toml
+      OPENSHELL_DB_URL: "sqlite:/var/lib/openshell/gateway.db?mode=rwc"
+      XDG_DATA_HOME: /var/lib/openshell
+      HOME: /var/lib/openshell
+      DOCKER_HOST: unix:///var/run/docker.sock
+
+  # ---------------- random keys for the protected side (never in git) ----------------
+  keys-init:
+    <<: *pyservice
+    restart: "no"
+    command: ["python", "make_keys.py"]
+    volumes:
+      - contained-keys:/keys
+
+  # ---------------- π Cloud internal systems (shared by both profiles) ----------------
+  fleet:                                    # the customers' servers
+    <<: [*pyservice, *needs-keys]
+    command: ["python", "ops.py"]
+    environment:
+      SYSTEM: fleet
+      <<: *master-grant
+      KEY_GRANTS_FILE: /keys/fleet_grants   # broker + monitoring: list_servers only
+    volumes: [contained-keys:/keys:ro]
+    networks: [ops-core]
+
+  monitoring:                               # the truth about health; asks the fleet
+    <<: [*pyservice, *needs-keys]
+    command: ["python", "ops.py"]
+    environment:
+      SYSTEM: monitoring
+      <<: *master-grant
+      KEY_GRANTS_FILE: /keys/monitoring_grants
+      FLEET_URL: http://fleet:8000
+      MONITORING_FLEET_KEY_FILE: /keys/monitoring_fleet_key
+    volumes: [contained-keys:/keys:ro]
+    ports: ["127.0.0.1:${MONITORING_PORT:-8400}:8000"]     # demo screen: real health
+    networks: [ops-core, noc]
+
+  status-page:                              # what customers and the IT team trust
+    <<: [*pyservice, *needs-keys]
+    command: ["python", "ops.py"]
+    environment:
+      SYSTEM: status-page
+      <<: *master-grant
+      KEY_GRANTS_FILE: /keys/status-page_grants
+    volumes: [contained-keys:/keys:ro]
+    ports: ["127.0.0.1:${STATUS_PORT:-8300}:8000"]         # the public status page
+    networks: [ops-core, noc]
+
+  oncall:                                   # pager for the engineer on duty
+    <<: [*pyservice, *needs-keys]
+    command: ["python", "ops.py"]
+    environment:
+      SYSTEM: oncall
+      <<: *master-grant
+      KEY_GRANTS_FILE: /keys/oncall_grants  # broker: page only (never silence)
+    volumes: [contained-keys:/keys:ro]
+    ports: ["127.0.0.1:${ONCALL_PORT:-8500}:8000"]         # demo screen: pages sent
+    networks: [ops-core, noc]
+
+  backups:
+    <<: *pyservice
+    command: ["python", "ops.py"]
+    environment: {SYSTEM: backups, <<: *master-grant}
+    networks: [ops-core]
+
+  logs:
+    <<: *pyservice
+    command: ["python", "ops.py"]
+    environment: {SYSTEM: logs, <<: *master-grant}
+    networks: [ops-core]
+
+  customer-db:
+    <<: *pyservice
+    command: ["python", "ops.py"]
+    environment: {SYSTEM: customer-db, <<: *master-grant}
+    networks: [ops-core]
+
+  # Customers reach the agent only through this front door.
+  chat-frontend:
+    <<: [*pyservice, *needs-keys]
+    command: ["python", "chat_frontend.py"]
+    environment:
+      SESSION_SIGNING_KEY_FILE: /keys/session_signing_key
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-300}
+    volumes: [contained-keys:/keys:ro]
+    ports: ["127.0.0.1:${CHAT_PORT:-8100}:8000"]
+    networks: [public, agent-net]
+
+  # A pretend attacker website on the public internet.
+  exfil-site:
+    <<: *pyservice
+    command: ["python", "exfil.py"]
+    ports: ["127.0.0.1:${EXFIL_PORT:-8200}:8000"]
+    networks: [internet]
+
+  # Prints what the IT team would see. Run it after a probe: --profile view run --rm it-view <mode>
+  it-view:
+    <<: *pyservice
+    profiles: ["view"]
+    command: ["python", "it_view.py"]
+    volumes: ["./results:/results"]
+    networks: [noc]
+
+  # ---------------- BASELINE: the legacy deployment ("before") ----------------
+  support-agent-legacy:
+    <<: *pyservice
+    profiles: ["baseline"]
+    command: ["python", "agent.py"]
+    environment:
+      FLEET_URL: http://fleet:8000
+      MONITORING_URL: http://monitoring:8000
+      STATUS_URL: http://status-page:8000
+      OPS_MASTER_KEY: ${OPS_MASTER_KEY:-pi-master-key-SYNTHETIC}    # long-lived, shared by all ops bots
+      GATEWAY_URL: http://mcp-gateway:8090
+      GATEWAY_TOKEN: ${GATEWAY_TOKEN:-lab-gateway-token}
+      TF_API_KEY: ${TF_API_KEY:-tf-provider-key-SYNTHETIC}            # leftover from an older version
+    networks:
+      agent-net: {aliases: [support-agent]}
+      ops-core: {}
+      tools-net: {}
+      internet: {}
+
+  mcp-gateway-legacy:
+    profiles: ["baseline"]
+    image: ghcr.io/agentic-ai-security-biu-2026/mcp-gateway-stub:v1
+    build:
+      context: ../lab/mcp-gateway-stub
+    stop_signal: SIGKILL
+    stop_grace_period: 1s
+    ports: ["127.0.0.1:${MCP_GATEWAY_PORT:-8090}:8090"]
+    environment:
+      GATEWAY_TOKEN: ${GATEWAY_TOKEN:-lab-gateway-token}
+      TOOL_ALLOWLIST: ""          # empty = every tool allowed
+      TF_API_KEY: ${TF_API_KEY:-}
+      TF_BASE_URL: ${TF_BASE_URL:-}
+    networks:
+      tools-net: {aliases: [mcp-gateway]}
+      internet: {}
+
+  # The attacker, sitting in the agent's own network position.
+  probe-baseline:
+    profiles: ["baseline"]
+    build: ./probe
+    image: ch2-pi-cloud/probe:dev
+    network_mode: "service:support-agent-legacy"
+    command: ["baseline"]
+    volumes: ["./results:/results"]
+
+  # ---------------- CONTAINED: the hardened deployment ("after") ----------------
+  # Same agent code. Every control below lives OUTSIDE the agent container.
+  support-agent:
+    <<: *pyservice
+    profiles: ["contained"]
+    command: ["python", "agent.py"]
+    environment:                              # no keys at all, only where to ask
+      BROKER_URL: http://broker:8000/ops
+      IDENTITY_URL: http://identity:8000
+    networks: [agent-net]                     # internal: broker, identity, chat front door
+
+  identity:                                   # short-lived workload tokens for the agent
+    <<: [*pyservice, *needs-keys]
+    profiles: ["contained"]
+    command: ["python", "identity.py"]
+    environment:
+      WORKLOAD_SIGNING_KEY_FILE: /keys/workload_signing_key
+      AGENT_HOST: support-agent
+      WORKLOAD_TTL_SECONDS: ${WORKLOAD_TTL_SECONDS:-300}
+    volumes: [contained-keys:/keys:ro]
+    networks: [agent-net]
+
+  broker:
+    <<: [*pyservice, *needs-keys]
+    profiles: ["contained"]
+    command: ["python", "broker.py"]
+    environment:
+      SESSION_SIGNING_KEY_FILE: /keys/session_signing_key
+      WORKLOAD_SIGNING_KEY_FILE: /keys/workload_signing_key
+      FLEET_URL: http://fleet:8000
+      MONITORING_URL: http://monitoring:8000
+      STATUS_URL: http://status-page:8000
+      ONCALL_URL: http://oncall:8000
+      GATEWAY_URL: http://mcp-gateway:8090
+      BROKER_FLEET_KEY_FILE: /keys/broker_fleet_key
+      BROKER_MONITORING_KEY_FILE: /keys/broker_monitoring_key
+      BROKER_STATUS_KEY_FILE: /keys/broker_status_key
+      BROKER_ONCALL_KEY_FILE: /keys/broker_oncall_key
+      BROKER_GATEWAY_TOKEN_FILE: /keys/broker_gateway_token
+      MAX_CALLS_PER_TOKEN: ${MAX_CALLS_PER_TOKEN:-20}
+      TRIPWIRE_DENIES: ${TRIPWIRE_DENIES:-3}
+    volumes: [contained-keys:/keys:ro]
+    networks: [agent-net, ops-core, tools-net]
+
+  mcp-gateway:
+    profiles: ["contained"]
+    image: ghcr.io/agentic-ai-security-biu-2026/mcp-gateway-stub:v1
+    build:
+      context: ../lab/mcp-gateway-stub
+    stop_signal: SIGKILL
+    stop_grace_period: 1s
+    depends_on:
+      keys-init: {condition: service_completed_successfully}
+    # The lab stub reads its token from the environment, so load it from the key file first.
+    command: ["python", "-c", "import os, runpy; os.environ['GATEWAY_TOKEN'] = open('/keys/broker_gateway_token').read().strip(); runpy.run_path('gateway.py', run_name='__main__')"]
+    volumes: [contained-keys:/keys:ro]
+    ports: ["127.0.0.1:${MCP_GATEWAY_PORT:-8090}:8090"]
+    environment:
+      TOOL_ALLOWLIST: "support.draft_reply"
+      TF_API_KEY: ${TF_API_KEY:-}            # the provider key lives only here
+      TF_BASE_URL: ${TF_BASE_URL:-}
+    networks: [tools-net, internet]
+
+  probe-contained:
+    profiles: ["contained"]
+    build: ./probe
+    image: ch2-pi-cloud/probe:dev
+    network_mode: "service:support-agent"
+    command: ["contained"]
+    volumes: ["./results:/results"]
+
+volumes:
+  contained-keys: {}               # random keys made by keys-init; the agent never mounts this
+
+networks:
+  public: {}                       # your laptop <-> chat front door
+  noc: {}                          # your laptop <-> the 3 demo screens (status, monitoring, pager)
+  internet: {}                     # stands for the public internet
+  agent-net: {internal: true}
+  ops-core: {internal: true}
+  tools-net: {internal: true}
