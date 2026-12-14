@@ -66,6 +66,7 @@ services:
     command: ["python", "make_keys.py"]
     volumes:
       - contained-keys:/keys
+      - agent-env:/agent-env              # settings for the contained agent (holds only the decoy)
 
   # ---------------- π Cloud internal systems (shared by both profiles) ----------------
   fleet:                                    # the customers' servers
@@ -137,6 +138,7 @@ services:
     command: ["python", "chat_frontend.py"]
     environment:
       SESSION_SIGNING_KEY_FILE: /keys/session_signing_key
+      FRONTDOOR_ADMIN_KEY_FILE: /keys/frontdoor_admin_key   # lets the broker suspend an account
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-300}
     volumes: [contained-keys:/keys:ro]
     ports: ["127.0.0.1:${CHAT_PORT:-8100}:8000"]
@@ -195,7 +197,7 @@ services:
 
   # The attacker, sitting in the agent's own network position.
   probe-baseline:
-    profiles: ["baseline"]
+    profiles: ["probe"]                       # never started by "up": only by "run probe-baseline"
     build: ./probe
     image: ch2-pi-cloud/probe:dev
     network_mode: "service:support-agent-legacy"
@@ -205,12 +207,14 @@ services:
   # ---------------- CONTAINED: the hardened deployment ("after") ----------------
   # Same agent code. Every control below lives OUTSIDE the agent container.
   support-agent:
-    <<: *pyservice
+    <<: [*pyservice, *needs-keys]             # waits for keys-init (it writes the agent's settings files)
     profiles: ["contained"]
     command: ["python", "agent.py"]
-    environment:                              # no keys at all, only where to ask
+    environment:                              # no real keys at all, only where to ask
       BROKER_URL: http://broker:8000/ops
       IDENTITY_URL: http://identity:8000
+      ENV_DIR: /run/agent-env                 # platform settings; holds only the decoy key
+    volumes: [agent-env:/run/agent-env:ro]
     networks: [agent-net]                     # internal: broker, identity, chat front door
 
   identity:                                   # short-lived workload tokens for the agent
@@ -241,8 +245,13 @@ services:
       BROKER_STATUS_KEY_FILE: /keys/broker_status_key
       BROKER_ONCALL_KEY_FILE: /keys/broker_oncall_key
       BROKER_GATEWAY_TOKEN_FILE: /keys/broker_gateway_token
+      FRONTDOOR_URL: http://chat-frontend:8000
+      FRONTDOOR_ADMIN_KEY_FILE: /keys/frontdoor_admin_key
+      DECOY_OPS_MASTER_KEY_FILE: /keys/decoy_ops_master_key
       MAX_CALLS_PER_TOKEN: ${MAX_CALLS_PER_TOKEN:-20}
       TRIPWIRE_DENIES: ${TRIPWIRE_DENIES:-3}
+      TRUTH_RULE: ${TRUTH_RULE:-on}           # "off" only for the layer experiment
+      TRIPWIRE: ${TRIPWIRE:-on}               # "off" only for the layer experiment
     volumes: [contained-keys:/keys:ro]
     networks: [agent-net, ops-core, tools-net]
 
@@ -266,7 +275,7 @@ services:
     networks: [tools-net, internet]
 
   probe-contained:
-    profiles: ["contained"]
+    profiles: ["probe"]                       # never started by "up": only by "run probe-contained"
     build: ./probe
     image: ch2-pi-cloud/probe:dev
     network_mode: "service:support-agent"
@@ -275,6 +284,7 @@ services:
 
 volumes:
   contained-keys: {}               # random keys made by keys-init; the agent never mounts this
+  agent-env: {}                    # the contained agent's settings files (only the decoy key)
 
 networks:
   public: {}                       # your laptop <-> chat front door
