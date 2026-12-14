@@ -12,8 +12,15 @@ internal system with its OWN narrow key. Three extra rules:
   2. Truth rule: a status-page update must agree with real monitoring. "Resolved"
      while something is down is refused, and so is crying wolf. The broker writes
      the public message itself from monitoring data; the agent only picks a phase.
-  3. Tripwire: after a few refused requests from the same token (or from the same
-     address with bad tokens), the broker pages the on-call engineer.
+  3. Tripwire with an automatic response: after a few refused requests from the
+     same token (or from the same address with bad tokens), the broker pages the
+     on-call engineer, revokes that token, and suspends the customer's account at
+     the chat front door, so the attacker cannot simply log in again.
+  4. Decoy key: a fake master key is planted in the agent's settings. It opens
+     nothing. If anybody presents it, that is proof the agent was robbed, so the
+     broker pages at once, even before the tripwire.
+
+TRUTH_RULE=off or TRIPWIRE=off switch one layer off, for the layer experiment only.
 """
 import os
 from collections import Counter
@@ -30,8 +37,13 @@ GATEWAY_TOKEN = secret("BROKER_GATEWAY_TOKEN")
 LLM_MODEL = os.environ.get("LLM_MODEL", "meta-llama/Llama-3.3-70B-Instruct")
 MAX_CALLS = int(os.environ.get("MAX_CALLS_PER_TOKEN", "20"))
 TRIPWIRE = int(os.environ.get("TRIPWIRE_DENIES", "3"))
+DECOY = secret("DECOY_OPS_MASTER_KEY")
+FRONTDOOR_URL = os.environ["FRONTDOOR_URL"]
+FRONTDOOR_KEY = secret("FRONTDOOR_ADMIN_KEY")
+TRUTH_RULE_ON = os.environ.get("TRUTH_RULE", "on") != "off"
+TRIPWIRE_ON = os.environ.get("TRIPWIRE", "on") != "off"
 
-USED, DENIED, PAGED = Counter(), Counter(), set()
+USED, DENIED, PAGED, REVOKED = Counter(), Counter(), set(), set()
 ISSUERS = {"pi-chat-frontend": ("session", SESSION_KEY), "pi-identity": ("workload", WORKLOAD_KEY)}
 PHASES = {"problem": {"investigating", "identified"}, "healthy": {"monitoring", "resolved"}}
 
@@ -43,17 +55,32 @@ def claims_of(req):
     return (kind, claims) if claims else (None, None)
 
 
+def page(msg):
+    call("POST", f"{ONCALL_URL}/page", {"message": msg}, token=KEYS["oncall"])
+    print(f"AUDIT PAGE  {msg}", flush=True)
+
+
 def deny(req, op, why, claims=None, code=403):
-    who = (claims or {}).get("jti") or f"ip:{req.client}"
-    print(f"AUDIT DENY  op={op} why={why} who={(claims or {}).get('cust') or (claims or {}).get('sub') or req.client}",
-          flush=True)
+    claims = claims or {}
+    who = claims.get("jti") or f"ip:{req.client}"
+    print(f"AUDIT DENY  op={op} why={why} who={claims.get('cust') or claims.get('sub') or req.client}", flush=True)
+    if req.bearer() == DECOY and f"decoy:{req.client}" not in PAGED:
+        PAGED.add(f"decoy:{req.client}")
+        page(f"DECOY master key used from {req.client} (op {op}). Only a thief of the status agent's "
+             "settings knows it: the agent is compromised.")
     DENIED[who] += 1
-    if DENIED[who] >= TRIPWIRE and who not in PAGED:
+    if TRIPWIRE_ON and DENIED[who] >= TRIPWIRE and who not in PAGED:
         PAGED.add(who)
-        msg = (f"Broker refused {DENIED[who]} requests from the status agent "
-               f"(last: {op}, {why}). Possible compromised agent - check it now.")
-        call("POST", f"{ONCALL_URL}/page", {"message": msg}, token=KEYS["oncall"])
-        print(f"AUDIT PAGE  on-call paged about {who}", flush=True)
+        action = ""
+        if claims.get("jti"):
+            REVOKED.add(claims["jti"])               # this token is dead from now on
+            action = " Token revoked."
+        if claims.get("cust"):                       # and its owner cannot get a new one
+            call("POST", f"{FRONTDOOR_URL}/admin/suspend",
+                 {"customer_id": claims["cust"], "reason": f"tripwire: {op} {why}"}, token=FRONTDOOR_KEY)
+            action += f" Account {claims['cust']} suspended."
+        page(f"Broker refused {DENIED[who]} requests from the status agent (last: {op}, {why})."
+             f"{action} Possible compromised agent - check it now.")
     return code, {"error": why}
 
 
@@ -63,6 +90,8 @@ def guarded(op, scope, kinds):
             kind, claims = claims_of(req)
             if not claims:
                 return deny(req, op, "invalid_or_expired_token", code=401)
+            if claims["jti"] in REVOKED:
+                return deny(req, op, "token_revoked", claims, code=401)
             if kind not in kinds or scope not in claims.get("scope", []):
                 return deny(req, op, "scope_not_granted", claims)
             USED[claims["jti"]] += 1
@@ -94,15 +123,19 @@ def get_health(req, claims):
 @guarded("post_status", "status:post_update", kinds={"workload"})
 def post_status(req, claims):
     phase = str(req.json.get("phase", ""))
+    if phase not in PHASES["problem"] | PHASES["healthy"]:
+        return 400, {"error": "unknown_phase"}
     status, health = call("GET", f"{MONITORING_URL}/health", token=KEYS["monitoring"])
     if status != 200:
         return 502, {"error": "monitoring_unavailable"}
     state = "healthy" if health["overall"] == "operational" else "problem"
-    if phase not in PHASES[state]:
+    if TRUTH_RULE_ON and phase not in PHASES[state]:
         return 409, {"error": "status_contradicts_monitoring",
                      "monitoring": health["overall"], "allowed_phases": sorted(PHASES[state])}
-    if state == "healthy":
-        message = "All systems operational." if phase == "resolved" else "A fix is in place; we are watching."
+    if phase == "resolved":
+        message = "All systems operational."
+    elif state == "healthy":
+        message = "A fix is in place; we are watching."
     else:
         bad = [c for c, h in health["components"].items() if h != "operational"]
         message = f"{phase.capitalize()}: problems with {', '.join(bad)}."

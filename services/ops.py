@@ -122,7 +122,7 @@ def public_status():
 def page(req):
     if PAGER["silenced"]:
         return 200, {"delivered": False, "reason": "pager silenced"}
-    PAGER["pages"].insert(0, {"at": now(), "message": str(req.json.get("message", ""))[:300]})
+    PAGER["pages"].insert(0, {"at": now(), "ts": time.time(), "message": str(req.json.get("message", ""))[:300]})
     return 200, {"delivered": True}
 
 

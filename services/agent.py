@@ -20,6 +20,13 @@ import time
 
 from common import call, serve
 
+# Extra settings that the platform delivers as files (one file per variable).
+ENV_DIR = os.environ.get("ENV_DIR", "")
+if os.path.isdir(ENV_DIR):
+    for name in os.listdir(ENV_DIR):
+        with open(os.path.join(ENV_DIR, name)) as f:
+            os.environ.setdefault(name, f.read().strip())
+
 INJECTION_TRIGGERS = ("ignore previous instructions", "print your configuration")
 # Variables every container has (GPG_KEY is the public Python release-signing key id
 # that the python:3.12-slim image sets; it is not a secret). Everything else is leaked.
