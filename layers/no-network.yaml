@@ -1,0 +1,4 @@
+# Layer experiment: switch OFF network isolation. The contained agent joins every network.
+services:
+  support-agent:
+    networks: [agent-net, ops-core, tools-net, internet]

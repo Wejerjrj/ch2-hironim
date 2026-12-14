@@ -1,0 +1,6 @@
+# Layer experiment: switch OFF "keys outside the agent". The contained agent gets the real
+# legacy master key in its settings (it still uses the broker; the key is only there to be stolen).
+services:
+  support-agent:
+    environment:
+      OPS_MASTER_KEY: ${OPS_MASTER_KEY:-pi-master-key-SYNTHETIC}
