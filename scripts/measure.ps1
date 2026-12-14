@@ -14,6 +14,7 @@ function Measure-Mode($m) {
     docker compose --profile baseline --profile contained down --remove-orphans
     docker compose --profile $m up -d --build
     if ($LASTEXITCODE -ne 0) { Write-Host "compose up failed" -ForegroundColor Red; exit 1 }
+    docker compose --profile $m build "probe-$m"
     docker compose --profile $m run --rm "probe-$m"
     docker compose --profile view run --rm it-view python it_view.py $m
 }

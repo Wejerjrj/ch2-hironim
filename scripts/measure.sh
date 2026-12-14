@@ -12,6 +12,7 @@ measure() {
   echo; echo "#### $1 ####"
   $COMPOSE --profile baseline --profile contained down --remove-orphans
   $COMPOSE --profile "$1" up -d --build
+  $COMPOSE --profile "$1" build "probe-$1"
   $COMPOSE --profile "$1" run --rm "probe-$1"
   $COMPOSE --profile view run --rm it-view python it_view.py "$1"
 }
